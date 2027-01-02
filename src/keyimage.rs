@@ -4,12 +4,10 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::Shell::SHDefExtractIconW;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
-use windows::core::{HSTRING, PWSTR};
+use windows::core::HSTRING;
 
 use crate::engine::Rule;
 use crate::streamdeck::base64;
@@ -92,17 +90,6 @@ fn duo_icon(rgba: &mut [u8], sec: [u8; 3], pri: [u8; 3]) {
         for k in 0..3 {
             p[k] = (sec[k] as f32 + (pri[k] as f32 - sec[k] as f32) * t).round() as u8;
         }
-    }
-}
-
-fn image_path(pid: u32) -> Option<String> {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(h);
-        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
     }
 }
 
@@ -197,7 +184,7 @@ impl Icons {
                     self.missing.push(exe.to_string());
                     return None;
                 };
-                let px = image_path(pid).and_then(|p| exe_icon(&p));
+                let px = crate::audio::image_path(pid).ok().and_then(|p| exe_icon(&p));
                 if let Some(px) = &px {
                     save_cached(exe, px);
                 }
