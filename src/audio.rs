@@ -1,17 +1,106 @@
 //! Windows audio sessions on all active output devices: measure each app's real output, set per-app volume, restore.
-//! All COM objects live on the engine thread (MTA).
+//! All COM objects live on the engine thread (MTA); Windows' notifications only send it a `Wake`.
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IAgileObject, IAgileObject_Impl};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Threading::CreateEventW;
-use windows::core::{GUID, IUnknown, Interface, PCWSTR, Ref, Result, implement};
+use windows::core::{BOOL, GUID, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement};
+
+/// What gets the engine out of its sleep.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Wake {
+    /// Sessions or devices came or went: look at them again (`Mixer::refresh`).
+    Sessions,
+    /// Something else changed: an app started or stopped playing, the rules, the inspector, quitting.
+    Check,
+}
+
+/// Windows' audio notifications, each turned into a `Wake`.
+#[implement(IAudioSessionNotification, IMMNotificationClient)]
+struct Notify(mpsc::Sender<Wake>);
+
+impl IAudioSessionNotification_Impl for Notify_Impl {
+    fn OnSessionCreated(&self, _: Ref<IAudioSessionControl>) -> Result<()> {
+        let _ = self.0.send(Wake::Sessions);
+        Ok(())
+    }
+}
+
+impl IMMNotificationClient_Impl for Notify_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        let _ = self.0.send(Wake::Sessions);
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        let _ = self.0.send(Wake::Sessions);
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        let _ = self.0.send(Wake::Sessions);
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
+const UNKNOWN: i32 = -1;
+const DISCONNECTED: i32 = -2;
+
+/// Keeps a session's state (an `AudioSessionState`, or one of the two above) current.
+#[implement(IAudioSessionEvents)]
+struct Events(Arc<AtomicI32>, mpsc::Sender<Wake>);
+
+impl IAudioSessionEvents_Impl for Events_Impl {
+    fn OnStateChanged(&self, state: AudioSessionState) -> Result<()> {
+        self.0.store(state.0, SeqCst);
+        let _ = self.1.send(if state == AudioSessionStateExpired { Wake::Sessions } else { Wake::Check });
+        Ok(())
+    }
+    fn OnSessionDisconnected(&self, _: AudioSessionDisconnectReason) -> Result<()> {
+        self.0.store(DISCONNECTED, SeqCst);
+        let _ = self.1.send(Wake::Sessions);
+        Ok(())
+    }
+    fn OnDisplayNameChanged(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnIconPathChanged(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnSimpleVolumeChanged(&self, _: f32, _: BOOL, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnChannelVolumeChanged(&self, _: u32, _: *const f32, _: u32, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnGroupingParamChanged(&self, _: *const GUID, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// An output device we hear about new sessions from.
+struct Device {
+    mgr: IAudioSessionManager2,
+    notify: IAudioSessionNotification,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = unsafe { self.mgr.UnregisterSessionNotification(&self.notify) };
+    }
+}
 
 /// Session peak meters can lie (Discord's mirrors the whole device mix), so each app's level comes from
 /// process loopback: a capture of only that process tree's output (Windows 10 2004+).
@@ -117,6 +206,10 @@ struct Session {
     name: String,
     sid: String, // GetSessionIdentifier: app + device, survives the session being recreated
     root: u32,
+    tree: Vec<u32>, // its process, then each parent
+    ctl: IAudioSessionControl2,
+    events: IAudioSessionEvents,
+    state: Arc<AtomicI32>,
     vol: ISimpleAudioVolume, // the user's own volume (what mixers show and set): read, never ducked
     // Ducking lowers the per-channel volumes instead, which multiply with the user's and no mixer touches, so the
     // user can change an app's volume mid-duck without AudioDuck overwriting it or putting an old value back.
@@ -125,16 +218,40 @@ struct Session {
     last_set: Option<f32>, // gain we last wrote to every channel; None = channels untouched
 }
 
+impl Session {
+    fn playing(&self) -> bool {
+        self.state.load(SeqCst) == AudioSessionStateActive.0
+    }
+
+    fn gone(&self) -> bool {
+        [DISCONNECTED, AudioSessionStateExpired.0].contains(&self.state.load(SeqCst))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = unsafe { self.ctl.UnregisterAudioSessionNotification(&self.events) };
+    }
+}
+
 fn set_channels(chan: &IChannelAudioVolume, g: f32) -> bool {
     unsafe { chan.GetChannelCount().and_then(|n| chan.SetAllVolumes(&vec![g; n as usize], &CTX)) }.is_ok()
 }
 
 pub struct Mixer {
+    wake: mpsc::Sender<Wake>,
+    enumerator: Option<IMMDeviceEnumerator>, // once it reports device changes
+    devices: HashMap<String, Device>,        // active outputs by device id
     sessions: HashMap<String, Session>,
-    // root pid -> meter; None = loopback failed, use the session meter; absent = app not measured (reads as 0)
-    loopbacks: HashMap<u32, Option<ProcessMeter>>,
-    // root pid -> app name of rule sources found as running processes, measured even before they open an audio
-    // session: a session only shows up on the next refresh, which made the first second of a new sound go unnoticed.
+    procs: HashMap<u32, (String, u32)>, // as of the last new session; listing them is the slow part of a refresh
+    // Root pids of the apps to measure. Each has a loopback only while something in its process tree plays (and for
+    // LINGER after): a loopback wakes up 100 times a second even when the app is silent or has no stream at all.
+    measured: HashSet<u32>,
+    // root pid -> meter and when its app last played; None = loopback failed, use the session meter; absent = app not
+    // measured (reads as 0)
+    loopbacks: HashMap<u32, (Option<ProcessMeter>, Instant)>,
+    // root pid -> app name of running rule sources. Their own sessions aren't enough: a child process with another
+    // name can be the one playing.
     watched: HashMap<u32, String>,
     state_path: PathBuf,
     // Windows remembers per-app channel volumes, so sessions that vanish while ducked (or all of them, if we died) get
@@ -145,6 +262,9 @@ pub struct Mixer {
     // sessions that vanished ducked; each gets it back once, when it reappears.
     legacy: HashMap<String, f32>,
 }
+
+/// Opening a loopback delays the first level by about 20 ms, so an app that stops and starts again keeps its own.
+const LINGER: Duration = Duration::from_secs(2);
 
 const LEGACY_STATE: &str = "ducked_state.json";
 
@@ -177,97 +297,198 @@ fn root_pid(procs: &HashMap<u32, (String, u32)>, pid: u32, name: &str) -> u32 {
     cur
 }
 
+/// A process and its ancestors.
+fn tree(procs: &HashMap<u32, (String, u32)>, pid: u32) -> Vec<u32> {
+    let mut out = vec![pid];
+    while let Some(&(_, parent)) = procs.get(out.last().unwrap())
+        && procs.contains_key(&parent)
+        && !out.contains(&parent)
+    {
+        out.push(parent);
+    }
+    out
+}
+
+/// A string Windows allocated for us.
+fn take(s: PWSTR) -> String {
+    unsafe {
+        let out = s.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(s.0 as _));
+        out
+    }
+}
+
 impl Mixer {
-    pub fn new(state_path: PathBuf) -> Self {
+    pub fn new(state_path: PathBuf, wake: mpsc::Sender<Wake>) -> Self {
         let pending: HashSet<String> = std::fs::read_to_string(&state_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let legacy = std::fs::read_to_string(state_path.with_file_name(LEGACY_STATE)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        Self { sessions: HashMap::new(), loopbacks: HashMap::new(), watched: HashMap::new(), state_path, saved: pending.clone(), pending_restore: pending, legacy }
+        Self { wake, enumerator: None, devices: HashMap::new(), sessions: HashMap::new(), procs: HashMap::new(), measured: HashSet::new(), loopbacks: HashMap::new(), watched: HashMap::new(), state_path, saved: pending.clone(), pending_restore: pending, legacy }
     }
 
+    /// Brings `devices` in line with the active outputs. New ones report their new sessions from here on. False if one
+    /// couldn't be opened.
+    fn update_devices(&mut self) -> Result<bool> {
+        unsafe {
+            if self.enumerator.is_none() {
+                let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let notify: IMMNotificationClient = Notify(self.wake.clone()).into();
+                en.RegisterEndpointNotificationCallback(&notify)?; // never unregistered: the mixer lives as long as the process
+                self.enumerator = Some(en);
+            }
+            let Some(en) = &self.enumerator else { return Ok(false) };
+            let list = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            let (mut active, mut ok) = (HashSet::new(), true);
+            for i in 0..list.GetCount()? {
+                let device = list.Item(i)?;
+                let id = take(device.GetId()?);
+                if !self.devices.contains_key(&id) {
+                    let open = || {
+                        let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+                        let notify: IAudioSessionNotification = Notify(self.wake.clone()).into();
+                        mgr.RegisterSessionNotification(&notify)?;
+                        Result::Ok(Device { mgr, notify })
+                    };
+                    match open() {
+                        Ok(d) => _ = self.devices.insert(id.clone(), d),
+                        Err(_) => ok = false,
+                    }
+                }
+                active.insert(id);
+            }
+            self.devices.retain(|id, _| active.contains(id));
+            Ok(ok)
+        }
+    }
+
+    /// Looks at every device and session again; needed after a `Wake::Sessions` or when the rules change.
     /// `measure(app)`: whether that app needs an accurate level (each loopback costs a capture pipeline).
-    /// `watch(app)`: a rule source, measured as soon as its process runs, with or without an audio session.
-    pub fn refresh(&mut self, measure: impl Fn(&str) -> bool, watch: impl Fn(&str) -> bool) {
-        let procs = processes();
+    /// `watch(app)`: a rule source, measured also when only a child process of it has the session.
+    /// `scan`: list the running processes again even without a new session, for sources that have none yet.
+    /// False when Windows refused some of it (say, its audio service is restarting): try again later.
+    pub fn refresh(&mut self, measure: impl Fn(&str) -> bool, watch: impl Fn(&str) -> bool, mut scan: bool) -> bool {
+        // Sessions that ended come back as new ones, so let go of them before looking.
+        if self.sessions.values().any(|s| s.state.load(SeqCst) == DISCONNECTED) {
+            self.devices.clear(); // the audio service may have restarted under them
+        }
+        let (gone, kept) = std::mem::take(&mut self.sessions).into_iter().partition(|(_, s)| s.gone());
+        self.sessions = kept;
+        self.let_go(gone);
+
+        let Ok(mut ok) = self.update_devices() else { return false };
+        if scan {
+            self.procs = processes();
+        }
         let me = std::process::id();
         let mut found = HashMap::new();
         let mut legacy_hit = false;
-        unsafe {
-            let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return };
-            let Ok(devices) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return };
-            for i in 0..devices.GetCount().unwrap_or(0) {
-                let Ok(sessions) = devices.Item(i).and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)).and_then(|m| m.GetSessionEnumerator()) else { continue };
+        let mut broken = vec![];
+        for (id, device) in &self.devices {
+            unsafe {
+                let Ok(sessions) = device.mgr.GetSessionEnumerator() else {
+                    broken.push(id.clone());
+                    continue;
+                };
                 for j in 0..sessions.GetCount().unwrap_or(0) {
                     let Ok(ctl) = sessions.GetSession(j).and_then(|c| c.cast::<IAudioSessionControl2>()) else { continue };
                     let pid = ctl.GetProcessId().unwrap_or(0);
                     if pid == 0 || pid == me || ctl.GetState().is_ok_and(|s| s == AudioSessionStateExpired) {
                         continue; // pid 0 = system sounds
                     }
-                    let Ok(id) = ctl.GetSessionInstanceIdentifier() else { continue };
-                    let key = id.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(id.0 as _));
+                    let Ok(key) = ctl.GetSessionInstanceIdentifier().map(take) else { continue };
                     if let Some(s) = self.sessions.remove(&key) {
                         found.insert(key, s);
                         continue;
                     }
-                    let Some((name, _)) = procs.get(&pid) else { continue };
+                    if !std::mem::replace(&mut scan, true) {
+                        self.procs = processes();
+                    }
+                    let Some((name, _)) = self.procs.get(&pid) else { continue };
                     let (Ok(vol), Ok(chan), Ok(meter)) = (ctl.cast::<ISimpleAudioVolume>(), ctl.cast::<IChannelAudioVolume>(), ctl.cast::<IAudioMeterInformation>()) else { continue };
-                    let Ok(sid) = ctl.GetSessionIdentifier() else { continue };
-                    let sid_str = sid.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(sid.0 as _));
+                    let Ok(sid) = ctl.GetSessionIdentifier().map(take) else { continue };
+                    let state = Arc::new(AtomicI32::new(UNKNOWN));
+                    let events: IAudioSessionEvents = Events(state.clone(), self.wake.clone()).into();
+                    if ctl.RegisterAudioSessionNotification(&events).is_err() {
+                        ok = false;
+                        continue;
+                    }
+                    // Only if no notification came first: that one is newer.
+                    let _ = state.compare_exchange(UNKNOWN, ctl.GetState().map_or(UNKNOWN, |s| s.0), SeqCst, SeqCst);
                     // A session recreated while we had it ducked starts with the ducked channels (Windows persists them).
-                    if self.pending_restore.remove(&sid_str) {
+                    if self.pending_restore.remove(&sid) {
                         set_channels(&chan, 1.0);
                     }
-                    if let Some(v) = self.legacy.remove(&sid_str) {
+                    if let Some(v) = self.legacy.remove(&sid) {
                         let _ = vol.SetMasterVolume(v, &CTX);
                         legacy_hit = true;
                     }
-                    let root = root_pid(&procs, pid, name);
-                    found.insert(key, Session { name: name.clone(), sid: sid_str, root, vol, chan, meter, last_set: None });
+                    let (root, tree) = (root_pid(&self.procs, pid, name), tree(&self.procs, pid));
+                    found.insert(key, Session { name: name.clone(), sid, root, tree, ctl, events, state, vol, chan, meter, last_set: None });
                 }
             }
+        }
+        for id in broken {
+            self.devices.remove(&id);
+            ok = false;
         }
         if legacy_hit {
             let path = self.state_path.with_file_name(LEGACY_STATE);
             let _ = if self.legacy.is_empty() { std::fs::remove_file(path) } else { std::fs::write(path, serde_json::to_string(&self.legacy).unwrap_or_default()) };
         }
-        for s in self.sessions.values_mut() {
+        let gone = std::mem::replace(&mut self.sessions, found);
+        self.let_go(gone);
+
+        self.watched = self.procs.iter().filter(|(_, (n, _))| watch(n)).map(|(&pid, (n, _))| (root_pid(&self.procs, pid, n), n.clone())).collect();
+        self.measured = self.sessions.values().filter(|s| measure(&s.name)).map(|s| s.root).chain(self.watched.keys().copied()).collect();
+        ok
+    }
+
+    fn let_go(&mut self, sessions: HashMap<String, Session>) {
+        for mut s in sessions.into_values() {
             if s.last_set.is_some() {
                 self.pending_restore.insert(s.sid.clone()); // in case it comes back with the ducked channels
             }
-            restore(s); // best effort: the session is usually gone already
-        }
-        self.sessions = found;
-
-        self.watched = procs.iter().filter(|(_, (n, _))| watch(n)).map(|(&pid, (n, _))| (root_pid(&procs, pid, n), n.clone())).collect();
-        let roots: HashSet<u32> = self.sessions.values().filter(|s| measure(&s.name)).map(|s| s.root).chain(self.watched.keys().copied()).collect();
-        self.loopbacks.retain(|r, _| roots.contains(r));
-        for r in roots {
-            self.loopbacks.entry(r).or_insert_with(|| ProcessMeter::new(r).ok());
+            restore(&mut s); // best effort: the session is usually gone already
         }
     }
 
-    pub fn peaks(&self) -> HashMap<String, f32> {
+    /// Opens the loopbacks of the measured apps that started playing and closes those of the ones that stopped a while ago.
+    fn listen(&mut self) {
+        let playing: HashSet<u32> = self.sessions.values().filter(|s| s.playing()).flat_map(|s| &s.tree).copied().collect();
+        let now = Instant::now();
+        for &r in self.measured.intersection(&playing) {
+            self.loopbacks.entry(r).or_insert_with(|| (ProcessMeter::new(r).ok(), now)).1 = now;
+        }
+        self.loopbacks.retain(|r, (_, played)| self.measured.contains(r) && now - *played < LINGER);
+    }
+
+    /// Whether a measured app is playing or just was, so its level can change at any moment.
+    pub fn listening(&self) -> bool {
+        !self.loopbacks.is_empty()
+    }
+
+    /// Each app's peak since the last call.
+    pub fn peaks(&mut self) -> HashMap<String, f32> {
         let mut out: HashMap<String, f32> = HashMap::new();
         let mut read = HashSet::new();
         for (&root, name) in &self.watched {
-            if let Some(Some(m)) = self.loopbacks.get(&root)
+            let e = out.entry(name.clone()).or_default();
+            if let Some((Some(m), _)) = self.loopbacks.get(&root)
                 && read.insert(root)
             {
-                let e = out.entry(name.clone()).or_default();
                 *e = e.max(m.peak().unwrap_or(0.0));
             }
         }
         for s in self.sessions.values() {
             let peak = match self.loopbacks.get(&s.root) {
-                Some(Some(m)) if read.insert(s.root) => m.peak().unwrap_or(0.0),
-                Some(Some(_)) => 0.0, // already drained this app's loopback this call
-                Some(None) => unsafe { s.meter.GetPeakValue().unwrap_or(0.0) },
+                Some((Some(m), _)) if read.insert(s.root) => m.peak().unwrap_or(0.0),
+                Some((Some(_), _)) => 0.0, // already drained this app's loopback this call
+                Some((None, _)) => unsafe { s.meter.GetPeakValue().unwrap_or(0.0) },
                 None => 0.0,
             };
             let e = out.entry(s.name.clone()).or_default();
             *e = e.max(peak);
         }
+        self.listen(); // after reading, so the end of a sound that just stopped counts
         out
     }
 

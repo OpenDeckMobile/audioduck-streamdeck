@@ -1,6 +1,6 @@
 //! Measures how fast the engine notices a source app playing: `cargo run --release --example latency -- <source.exe> [secs]`.
-//! Runs the same mixer/ducker loop as the plugin with one rule (source -> a dummy target) and prints, as Unix ms,
-//! when the rule turns active and inactive, plus any loop iteration or refresh slower than expected.
+//! Runs the same mixer and ducker as the plugin, but ticking all the time, with one rule (source -> a dummy target) and
+//! prints, as Unix ms, when the rule turns active and inactive, plus any loop iteration or refresh slower than expected.
 #![allow(dead_code)]
 #[path = "../src/audio.rs"]
 mod audio;
@@ -19,13 +19,14 @@ fn main() {
     let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(15);
     let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
     let state = std::env::temp_dir().join("audioduck-latency-state.json");
-    let mut mixer = audio::Mixer::new(state);
+    let (wake, wakes) = std::sync::mpsc::channel();
+    let mut mixer = audio::Mixer::new(state, wake);
     let rules = vec![engine::Rule { sources: vec![source.clone()], targets: vec!["nonexistent-target.exe".into()], ..Default::default() }];
     let settings = engine::Settings::default();
     let mut ducker = engine::Ducker::default();
-    let (tick, refresh_every) = (Duration::from_millis(30), Duration::from_secs(1));
+    let tick = Duration::from_millis(30);
     let start = Instant::now();
-    let (mut last, mut last_refresh, mut was) = (Instant::now(), Instant::now() - refresh_every, false);
+    let (mut last, mut was, mut look) = (Instant::now(), false, true);
     println!("ready {} source={source}", now_ms());
     while start.elapsed() < Duration::from_secs(secs) {
         std::thread::sleep(tick);
@@ -35,10 +36,10 @@ fn main() {
         if dt > 60.0 {
             println!("slow tick {dt:.0} ms at {}", now_ms());
         }
-        if now - last_refresh >= refresh_every {
-            last_refresh = now;
+        look |= wakes.try_iter().filter(|&w| w == audio::Wake::Sessions).count() > 0;
+        if std::mem::take(&mut look) {
             let t = Instant::now();
-            mixer.refresh(|app| app == source, |app| app == source);
+            mixer.refresh(|app| app == source, |app| app == source, false);
             let took = t.elapsed().as_millis();
             if took > 20 {
                 println!("refresh took {took} ms at {}", now_ms());

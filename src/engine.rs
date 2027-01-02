@@ -56,6 +56,11 @@ impl Ducker {
         self.last_loud.clear();
     }
 
+    /// Whether anything is ducked, held or still fading back.
+    pub fn busy(&self) -> bool {
+        self.active.contains(&true) || self.gains.values().any(|&g| g < 1.0)
+    }
+
     /// `peaks`: app name -> current peak (0..1) for every app with audio. Returns app -> gain (0..1).
     pub fn step(&mut self, rules: &[Rule], s: &Settings, peaks: &HashMap<String, f32>, dt_ms: f64) -> &HashMap<String, f32> {
         self.t += dt_ms;

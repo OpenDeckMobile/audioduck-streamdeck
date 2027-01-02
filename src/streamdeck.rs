@@ -2,26 +2,59 @@
 //! style). A tap turns the key off and on, the image (see keyimage.rs) shows its state, and the property inspector edits
 //! it (plus the shared timings and the key's style) and shows live levels.
 use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tungstenite::protocol::Role;
 use tungstenite::{Message, WebSocket};
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Storage::FileSystem::{FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindFirstChangeNotificationW, FindNextChangeNotification};
 use windows::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
 use windows::core::HSTRING;
 
+use crate::audio::Wake;
 use crate::keyimage::{Icons, State, key_image};
 use crate::engine::Rule;
 use crate::{Config, SharedRef, save_config};
 
-const POLL: Duration = Duration::from_millis(250);
+/// Between two updates of an open inspector, and from a profile being saved to reading it.
+const PACE: Duration = Duration::from_millis(250);
 const ACTION: &str = "com.xenside.audioduck.rule";
 
 type Ws = WebSocket<TcpStream>;
+
+/// What `run` waits for.
+pub enum Msg {
+    Deck(Value),  // from Stream Deck
+    Raw(Vec<u8>), // a reply the reading side owes (a pong)
+    Profiles,     // Stream Deck saved a profile
+    Active,       // the keys that are ducking changed (`Live::active`)
+    NewApp(String), // the first session of an app, so it is running
+    Quit,         // Stream Deck is gone
+}
+
+/// The reading side of the socket. What the WebSocket layer wants to answer goes through `run`, the only writer.
+struct ReadHalf(TcpStream, Sender<Msg>);
+
+impl Read for ReadHalf {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for ReadHalf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _ = self.1.send(Msg::Raw(buf.to_vec()));
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// What Stream Deck passes on the command line.
 pub struct Args {
@@ -64,26 +97,30 @@ fn is_set_up(r: &Rule) -> bool {
     !r.sources.is_empty() && (r.all_others || !r.targets.is_empty())
 }
 
-/// The key's image for its settings.
-fn image(shared: &SharedRef, icons: &mut Icons, settings: &Value) -> String {
-    let r = setup(settings);
-    let state = if !is_set_up(&r) {
+fn state(shared: &SharedRef, r: &Rule) -> State {
+    if !is_set_up(r) {
         State::SetUp
     } else if !r.enabled {
         State::Off
-    } else if shared.lock().unwrap().live.active.contains(&r) {
+    } else if shared.lock().unwrap().live.active.contains(r) {
         State::Ducking // identical keys do the same thing, so they show the same state
     } else {
         State::Listening
-    };
-    key_image(icons, settings, state, &r)
+    }
 }
 
 fn set_config(shared: &SharedRef, change: impl FnOnce(&mut Config)) {
     let mut sh = shared.lock().unwrap();
     change(&mut sh.config);
     sh.rev += 1;
+    let _ = sh.wake.send(Wake::Check);
     save_config(&sh.config);
+}
+
+fn set_inspector(shared: &SharedRef, open: bool) {
+    let mut sh = shared.lock().unwrap();
+    sh.inspector_open = open;
+    let _ = sh.wake.send(Wake::Check);
 }
 
 /// Adds the settings of every AudioDuck key in a profile manifest.
@@ -105,17 +142,17 @@ fn profile_dirs() -> Vec<PathBuf> {
     vec![root.join("ProfilesV3"), root.join("ProfilesV2")]
 }
 
-/// Sleeps until Windows reports Stream Deck writing a profile (right after a key is added, changed or deleted), then
-/// sends a note. Runs until the plugin side is gone.
-fn watch_profiles(changed: mpsc::Sender<()>) {
+/// Sends a note at once, then sleeps until Windows reports Stream Deck writing a profile (right after a key is added,
+/// changed or deleted) and sends one each time. Runs until the plugin side is gone.
+fn watch_profiles(msgs: Sender<Msg>) {
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
     let handles: Vec<_> = profile_dirs().iter().filter_map(|d| unsafe { FindFirstChangeNotificationW(&HSTRING::from(d.as_path()), true, filter) }.ok()).collect();
-    if handles.is_empty() {
+    if msgs.send(Msg::Profiles).is_err() || handles.is_empty() {
         return;
     }
     loop {
         let i = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
-        if i >= handles.len() || changed.send(()).is_err() {
+        if i >= handles.len() || msgs.send(Msg::Profiles).is_err() {
             return;
         }
         let _ = unsafe { FindNextChangeNotification(handles[i]) };
@@ -172,15 +209,29 @@ struct Key {
     settings: Value,
     on_disk: Value, // its settings as of when it appeared, until Stream Deck has saved a change (see `merge`)
     shown: String,  // image last sent
+    drawn: Option<(Value, State)>, // what it was drawn from; None = draw it again
+    missing: Vec<String>, // apps it shows whose icon we don't have yet
 }
 
-/// Talks to Stream Deck until it disconnects.
-pub fn run(a: Args, shared: &SharedRef) {
+/// Talks to Stream Deck until it disconnects. Sleeps until a message, except for an open inspector's live levels.
+pub fn run(a: Args, shared: &SharedRef, tx: Sender<Msg>, msgs: Receiver<Msg>) {
     let Ok(stream) = TcpStream::connect(("127.0.0.1", a.port)) else { return };
     // No timeout on the handshake: a starting Stream Deck takes up to 16 s to answer. If it dies, the read fails.
     let Ok((mut ws, _)) = tungstenite::client(format!("ws://127.0.0.1:{}", a.port), stream) else { return };
-    let _ = ws.get_ref().set_read_timeout(Some(POLL)); // the read timeout is the poll tick
     send(&mut ws, json!({ "event": a.event, "uuid": a.uuid }));
+    let Ok(stream) = ws.get_ref().try_clone() else { return };
+    let (half, from_deck) = (ReadHalf(stream, tx.clone()), tx.clone());
+    std::thread::spawn(move || {
+        let mut ws = WebSocket::from_raw_socket(half, Role::Client, None);
+        loop {
+            match ws.read() {
+                Ok(Message::Text(t)) => if let Ok(v) = serde_json::from_str(&t) { let _ = from_deck.send(Msg::Deck(v)); },
+                Ok(Message::Close(_)) | Err(_) => break, // Stream Deck closed the connection
+                Ok(_) => {}
+            }
+        }
+        let _ = from_deck.send(Msg::Quit);
+    });
 
     let mut keys: HashMap<String, Key> = HashMap::new();
     let mut icons = Icons::default();
@@ -190,94 +241,106 @@ pub fn run(a: Args, shared: &SharedRef) {
     // Keys on other pages and profiles come from Stream Deck's saved profiles, re-read whenever Windows reports Stream
     // Deck saving one (a key added, changed or deleted). Elgato's app only: elsewhere, on-screen keys only.
     let from_profiles = hosted_by_stream_deck();
-    let (changed_tx, changed) = mpsc::channel();
     if from_profiles {
-        std::thread::spawn(move || watch_profiles(changed_tx));
+        std::thread::spawn(move || watch_profiles(tx));
     }
-    let mut dirty = true; // the list of what every key does needs rebuilding
+    let mut saved = (!from_profiles).then(Vec::new); // what they held when last read
+    let mut read_at: Option<Instant> = None; // when to read them again
+    let mut dirty = false; // the list of what every key does needs rebuilding
     loop {
-        match ws.read() {
-            Ok(Message::Text(t)) => {
-                let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
-                let ctx = v["context"].as_str().unwrap_or_default().to_string();
-                let action = v["action"].as_str().unwrap_or_default().to_string();
-                let settings = v["payload"]["settings"].clone();
-                match v["event"].as_str().unwrap_or_default() {
-                    "willAppear" => {
-                        // Earlier versions titled the key; the image carries everything now.
-                        send(&mut ws, json!({ "event": "setTitle", "context": ctx, "payload": { "title": "", "target": 0 } }));
-                        keys.insert(ctx, Key { on_disk: settings.clone(), settings, shown: String::new() });
-                        dirty = true;
-                    }
-                    "didReceiveSettings" => {
-                        if let Some(k) = keys.get_mut(&ctx) {
-                            k.settings = settings;
+        let wait = read_at.map(|t| t.saturating_duration_since(Instant::now())).or(inspector.is_some().then_some(PACE));
+        let first = match wait {
+            Some(wait) => msgs.recv_timeout(wait).ok(),
+            None => msgs.recv().ok(),
+        };
+        for msg in first.into_iter().chain(msgs.try_iter()) {
+            match msg {
+                Msg::Deck(v) => {
+                    let ctx = v["context"].as_str().unwrap_or_default().to_string();
+                    let action = v["action"].as_str().unwrap_or_default().to_string();
+                    let settings = v["payload"]["settings"].clone();
+                    match v["event"].as_str().unwrap_or_default() {
+                        "willAppear" => {
+                            // Earlier versions titled the key; the image carries everything now.
+                            send(&mut ws, json!({ "event": "setTitle", "context": ctx, "payload": { "title": "", "target": 0 } }));
+                            keys.insert(ctx, Key { on_disk: settings.clone(), settings, shown: String::new(), drawn: None, missing: vec![] });
                             dirty = true;
                         }
-                    }
-                    "willDisappear" => {
-                        keys.remove(&ctx);
-                        dirty = true;
-                    }
-                    "keyUp" => match keys.get_mut(&ctx) {
-                        Some(k) if is_set_up(&setup(&k.settings)) => {
-                            let on = setup(&k.settings).enabled;
-                            k.settings["enabled"] = (!on).into();
-                            let settings = k.settings.clone();
-                            send(&mut ws, json!({ "event": "setSettings", "context": ctx, "payload": settings }));
+                        "didReceiveSettings" => {
+                            if let Some(k) = keys.get_mut(&ctx) {
+                                k.settings = settings;
+                                dirty = true;
+                            }
+                        }
+                        "willDisappear" => {
+                            keys.remove(&ctx);
                             dirty = true;
                         }
-                        _ => send(&mut ws, json!({ "event": "showAlert", "context": ctx })), // not set up yet
-                    },
-                    "propertyInspectorDidAppear" => {
-                        shared.lock().unwrap().inspector_open = true;
-                        inspector = Some((action, ctx));
-                        sent_rev = None;
-                        sent_settings = Value::Null;
-                    }
-                    "propertyInspectorDidDisappear" => {
-                        shared.lock().unwrap().inspector_open = false;
-                        inspector = None;
-                    }
-                    "sendToPlugin" => {
-                        // The inspector sends the shared timings on every change, or {} when it loads and wants them.
-                        if let Ok(config) = serde_json::from_value::<Config>(v["payload"]["config"].clone()) {
-                            set_config(shared, |c| *c = config);
-                        } else {
+                        "keyUp" => match keys.get_mut(&ctx) {
+                            Some(k) if is_set_up(&setup(&k.settings)) => {
+                                let on = setup(&k.settings).enabled;
+                                k.settings["enabled"] = (!on).into();
+                                let settings = k.settings.clone();
+                                send(&mut ws, json!({ "event": "setSettings", "context": ctx, "payload": settings }));
+                                dirty = true;
+                            }
+                            _ => send(&mut ws, json!({ "event": "showAlert", "context": ctx })), // not set up yet
+                        },
+                        "propertyInspectorDidAppear" => {
+                            set_inspector(shared, true);
+                            inspector = Some((action, ctx));
                             sent_rev = None;
                             sent_settings = Value::Null;
                         }
+                        "propertyInspectorDidDisappear" => {
+                            set_inspector(shared, false);
+                            inspector = None;
+                        }
+                        "sendToPlugin" => {
+                            // The inspector sends the shared timings on every change, or {} when it loads and wants them.
+                            if let Ok(config) = serde_json::from_value::<Config>(v["payload"]["config"].clone()) {
+                                set_config(shared, |c| *c = config);
+                            } else {
+                                sent_rev = None;
+                                sent_settings = Value::Null;
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                Msg::Raw(bytes) => _ = ws.get_mut().write_all(&bytes),
+                Msg::Profiles => _ = read_at.get_or_insert(Instant::now() + PACE), // a burst of writes is read once
+                Msg::Active => {} // drawn below
+                Msg::NewApp(app) => keys.values_mut().filter(|k| k.missing.contains(&app)).for_each(|k| k.drawn = None),
+                Msg::Quit => return,
             }
-            Ok(Message::Close(_)) => return,
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(_) => return, // Stream Deck closed the connection
         }
-        if changed.try_iter().count() > 0 {
-            dirty = true;
+        if read_at.is_some_and(|t| t <= Instant::now()) {
+            match saved_keys() {
+                Some(now) => (saved, read_at, dirty) = (Some(now), None, true),
+                None => read_at = Some(Instant::now() + PACE), // Stream Deck is mid-write: the last list stands until then
+            }
         }
-        if dirty {
-            let all = if from_profiles {
-                saved_keys().map(|saved| merge(saved, keys.values_mut().map(|k| (&mut k.on_disk, &k.settings))))
-            } else {
-                Some(keys.values().map(|k| k.settings.clone()).collect())
-            };
-            // A failed read (Stream Deck mid-write) keeps the last list and `dirty`: retried next tick.
-            if let Some(all) = all {
-                dirty = false;
-                let rules: Vec<Rule> = all.iter().map(setup).filter(is_set_up).collect();
-                let mut sh = shared.lock().unwrap();
-                if sh.rules != rules {
-                    sh.rules = rules;
-                    sh.rev += 1;
-                }
+        if dirty && let Some(saved) = &saved {
+            dirty = false;
+            let all = merge(saved.clone(), keys.values_mut().map(|k| (&mut k.on_disk, &k.settings)));
+            let rules: Vec<Rule> = all.iter().map(setup).filter(is_set_up).collect();
+            let mut sh = shared.lock().unwrap();
+            if sh.rules != rules {
+                sh.rules = rules;
+                sh.rev += 1;
+                let _ = sh.wake.send(Wake::Check);
             }
         }
         for (ctx, k) in keys.iter_mut() {
-            let now = image(shared, &mut icons, &k.settings);
+            let r = setup(&k.settings);
+            let state = state(shared, &r);
+            if k.drawn.as_ref().is_some_and(|(s, st)| *st == state && *s == k.settings) {
+                continue;
+            }
+            let now = key_image(&mut icons, &k.settings, state, &r);
+            k.missing = std::mem::take(&mut icons.missing);
+            k.drawn = Some((k.settings.clone(), state));
             if now != k.shown {
                 send(&mut ws, json!({ "event": "setImage", "context": ctx, "payload": { "image": now, "target": 0 } }));
                 k.shown = now;
@@ -310,19 +373,75 @@ pub fn run(a: Args, shared: &SharedRef) {
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
+    use std::sync::mpsc::{Sender, channel};
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
+    use tungstenite::Message;
+
+    use super::{Msg, Ws};
 
     fn shared() -> crate::SharedRef {
-        std::sync::Arc::new(std::sync::Mutex::new(crate::Shared { config: Default::default(), rules: vec![], rev: 0, live: Default::default(), inspector_open: false, quit: false }))
+        std::sync::Arc::new(std::sync::Mutex::new(crate::Shared { config: Default::default(), rules: vec![], rev: 0, live: Default::default(), inspector_open: false, quit: false, wake: channel().0 }))
     }
 
-    /// `run` against a fake host on its own port: the host's listener and the plugin's thread.
-    fn start(shared: crate::SharedRef) -> (TcpListener, std::thread::JoinHandle<()>) {
+    /// `run` against a fake host on its own port: the host's listener, the plugin's thread and the engine's way in.
+    fn start(shared: crate::SharedRef) -> (TcpListener, std::thread::JoinHandle<()>, Sender<Msg>) {
         let host = TcpListener::bind("127.0.0.1:0").unwrap();
         let args = super::Args { port: host.local_addr().unwrap().port(), uuid: "u".into(), event: "registerPlugin".into() };
-        (host, std::thread::spawn(move || super::run(args, &shared)))
+        let (tx, msgs) = channel();
+        let engine = tx.clone();
+        (host, std::thread::spawn(move || super::run(args, &shared, tx, msgs)), engine)
+    }
+
+    /// The next thing the plugin sends, or Null after `ms` of silence.
+    fn next(ws: &mut Ws, ms: u64) -> Value {
+        ws.get_ref().set_read_timeout(Some(Duration::from_millis(ms))).unwrap();
+        ws.read().ok().and_then(|m| serde_json::from_str(m.to_text().ok()?).ok()).unwrap_or_default()
+    }
+
+    #[test]
+    fn draws_a_key_only_when_it_changes() {
+        let shared = shared();
+        let (host, plugin, engine) = start(shared.clone());
+        let mut ws = tungstenite::accept(host.accept().unwrap().0).unwrap();
+        assert_eq!(next(&mut ws, 2000)["event"], "registerPlugin");
+        let mut settings = json!({ "sources": ["qqnoapp.exe"], "targets": ["zznoapp.exe"], "enabled": true });
+        ws.send(Message::text(json!({ "event": "willAppear", "context": "k", "payload": { "settings": settings } }).to_string())).unwrap();
+        assert_eq!(next(&mut ws, 2000)["event"], "setTitle");
+        let listening = next(&mut ws, 2000);
+        assert_eq!(listening["event"], "setImage");
+        assert_eq!(shared.lock().unwrap().rules, [super::setup(&settings)]);
+        // Nothing changes: nothing is sent, also when an app starts without bringing its icon.
+        engine.send(Msg::NewApp("qqnoapp.exe".into())).unwrap();
+        engine.send(Msg::Active).unwrap();
+        assert_eq!(next(&mut ws, 600), Value::Null);
+        // Ducking starts, then ends.
+        shared.lock().unwrap().live.active = vec![super::setup(&settings)];
+        engine.send(Msg::Active).unwrap();
+        let ducking = next(&mut ws, 2000);
+        assert!(ducking["event"] == "setImage" && ducking != listening);
+        shared.lock().unwrap().live.active.clear();
+        engine.send(Msg::Active).unwrap();
+        assert_eq!(next(&mut ws, 2000), listening);
+        // A tap turns it off: saved, drawn once, and the engine has the new list.
+        ws.send(Message::text(json!({ "event": "keyUp", "context": "k" }).to_string())).unwrap();
+        settings["enabled"] = false.into();
+        assert_eq!(next(&mut ws, 2000), json!({ "event": "setSettings", "context": "k", "payload": settings }));
+        assert_eq!(next(&mut ws, 2000)["event"], "setImage");
+        assert!(!shared.lock().unwrap().rules[0].enabled);
+        // An open inspector gets levels four times a second, a closed one none.
+        ws.send(Message::text(json!({ "event": "propertyInspectorDidAppear", "context": "k", "action": "a" }).to_string())).unwrap();
+        let t = Instant::now();
+        (0..4).for_each(|_| assert!(next(&mut ws, 2000)["payload"]["live"].is_object()));
+        assert!((500..1500).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
+        ws.send(Message::text(json!({ "event": "propertyInspectorDidDisappear", "context": "k" }).to_string())).unwrap();
+        while !next(&mut ws, 600).is_null() {}
+        // Pings are answered although the reading thread never writes.
+        ws.send(Message::Ping("x".into())).unwrap();
+        assert!(matches!(ws.read(), Ok(Message::Pong(_))));
+        drop(ws);
+        ends(plugin);
     }
 
     fn ends(plugin: std::thread::JoinHandle<()>) {
@@ -335,7 +454,7 @@ mod tests {
 
     #[test]
     fn waits_for_a_host_that_answers_late() {
-        let (host, plugin) = start(shared());
+        let (host, plugin, _engine) = start(shared());
         let stream = host.accept().unwrap().0;
         std::thread::sleep(Duration::from_secs(1)); // Stream Deck starting up: 7 to 16 s
         assert!(!plugin.is_finished(), "gave up on the handshake");
@@ -348,7 +467,7 @@ mod tests {
 
     #[test]
     fn ends_when_the_host_dies_before_answering() {
-        let (host, plugin) = start(shared());
+        let (host, plugin, _engine) = start(shared());
         drop(host.accept().unwrap());
         ends(plugin);
     }

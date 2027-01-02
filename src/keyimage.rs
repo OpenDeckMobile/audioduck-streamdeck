@@ -2,7 +2,6 @@
 //! colours). Top to bottom: the apps that trigger the ducking, a pill with the volume the others go down to, and the
 //! apps that go down. Drawn as SVG, sent as PNG data URIs.
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use windows::Win32::Foundation::CloseHandle;
@@ -16,7 +15,6 @@ use crate::engine::Rule;
 use crate::streamdeck::base64;
 
 const ICON: u32 = 64;
-const RETRY: Duration = Duration::from_secs(3);
 
 /// Same palettes as Foreground Boost / Volume Controller NEO: (background, secondary, accent).
 const PRESETS: [(&str, [&str; 3]); 4] = [
@@ -176,12 +174,12 @@ fn save_cached(exe: &str, rgba: &[u8]) {
     let _ = std::fs::write(path, crate::icon::encode(rgba, ICON));
 }
 
-/// App icons by exe name: from the disk cache, else from a running process (an app that isn't running and was never
-/// seen is retried every RETRY).
+/// App icons by exe name: from the disk cache, else from a running process.
 #[derive(Default)]
 pub struct Icons {
     rgba: HashMap<String, Option<Vec<u8>>>,
-    tried: HashMap<String, Instant>,
+    /// Apps drawn without their icon since this was last emptied, because they aren't running and were never seen.
+    pub missing: Vec<String>,
     png: HashMap<(String, bool, String), String>, // (exe, duo, colours) -> base64 PNG
 }
 
@@ -195,11 +193,10 @@ impl Icons {
             if let Some(px) = load_cached(exe) {
                 self.rgba.insert(exe.to_string(), Some(px));
             } else {
-                if self.tried.get(exe).is_some_and(|t| t.elapsed() < RETRY) {
+                let Some((pid, _)) = crate::audio::processes().into_iter().find(|(_, (n, _))| n == exe) else {
+                    self.missing.push(exe.to_string());
                     return None;
-                }
-                self.tried.insert(exe.to_string(), Instant::now());
-                let pid = crate::audio::processes().into_iter().find(|(_, (n, _))| n == exe)?.0;
+                };
                 let px = image_path(pid).and_then(|p| exe_icon(&p));
                 if let Some(px) = &px {
                     save_cached(exe, px);
