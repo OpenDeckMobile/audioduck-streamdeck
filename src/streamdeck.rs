@@ -177,8 +177,9 @@ struct Key {
 /// Talks to Stream Deck until it disconnects.
 pub fn run(a: Args, shared: &SharedRef) {
     let Ok(stream) = TcpStream::connect(("127.0.0.1", a.port)) else { return };
-    let _ = stream.set_read_timeout(Some(POLL)); // the read timeout is the poll tick
+    // No timeout on the handshake: a starting Stream Deck takes up to 16 s to answer. If it dies, the read fails.
     let Ok((mut ws, _)) = tungstenite::client(format!("ws://127.0.0.1:{}", a.port), stream) else { return };
+    let _ = ws.get_ref().set_read_timeout(Some(POLL)); // the read timeout is the poll tick
     send(&mut ws, json!({ "event": a.event, "uuid": a.uuid }));
 
     let mut keys: HashMap<String, Key> = HashMap::new();
@@ -308,7 +309,49 @@ pub fn run(a: Args, shared: &SharedRef) {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+
+    fn shared() -> crate::SharedRef {
+        std::sync::Arc::new(std::sync::Mutex::new(crate::Shared { config: Default::default(), rules: vec![], rev: 0, live: Default::default(), inspector_open: false, quit: false }))
+    }
+
+    /// `run` against a fake host on its own port: the host's listener and the plugin's thread.
+    fn start(shared: crate::SharedRef) -> (TcpListener, std::thread::JoinHandle<()>) {
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        let args = super::Args { port: host.local_addr().unwrap().port(), uuid: "u".into(), event: "registerPlugin".into() };
+        (host, std::thread::spawn(move || super::run(args, &shared)))
+    }
+
+    fn ends(plugin: std::thread::JoinHandle<()>) {
+        let t = Instant::now();
+        while !plugin.is_finished() {
+            assert!(t.elapsed() < Duration::from_secs(5), "still running without a host");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn waits_for_a_host_that_answers_late() {
+        let (host, plugin) = start(shared());
+        let stream = host.accept().unwrap().0;
+        std::thread::sleep(Duration::from_secs(1)); // Stream Deck starting up: 7 to 16 s
+        assert!(!plugin.is_finished(), "gave up on the handshake");
+        let mut ws = tungstenite::accept(stream).unwrap();
+        let hello: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(hello, json!({ "event": "registerPlugin", "uuid": "u" }));
+        drop(ws);
+        ends(plugin);
+    }
+
+    #[test]
+    fn ends_when_the_host_dies_before_answering() {
+        let (host, plugin) = start(shared());
+        drop(host.accept().unwrap());
+        ends(plugin);
+    }
 
     #[test]
     fn collect_finds_keys_at_any_depth() {
