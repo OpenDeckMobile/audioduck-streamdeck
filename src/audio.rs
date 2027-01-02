@@ -263,10 +263,9 @@ impl Session {
         self.disconnected() || unsafe { self.ctl.GetState() }.is_ok_and(|s| s == AudioSessionStateExpired)
     }
 
-    /// Full channels again. If the app closed while ducked, that has to wait until it is back.
-    fn restore(&mut self, pending: &mut HashSet<String>) {
-        if self.last_set.take().is_some() && (self.gone() || !set_channels(&self.chan, 1.0)) {
-            pending.insert(self.sid.clone());
+    fn restore(&mut self) {
+        if self.last_set.take().is_some() {
+            set_channels(&self.chan, 1.0);
         }
     }
 }
@@ -290,10 +289,9 @@ pub struct Mixer {
     // name.
     watched: HashMap<u32, String>,
     state_path: PathBuf,
-    // Windows remembers per-app channel volumes, so sessions that vanish while ducked (or all of them, if we died) get
-    // full channels back when they reappear. Keyed by session identifier.
-    pending_restore: HashSet<String>,
-    saved: HashSet<String>,
+    // Every session ever ducked, by session identifier: full channels whenever one appears. Windows remembers an app's
+    // channel volumes, and late: one that closes while ducked, or within a moment of being restored, comes back ducked.
+    ducked: HashSet<String>,
     // Builds before channel ducking lowered the user's volume itself and left sid -> their volume in LEGACY_STATE for
     // sessions that vanished ducked; each gets it back once, when it reappears.
     legacy: HashMap<String, f32>,
@@ -376,9 +374,9 @@ fn take(s: PWSTR) -> String {
 
 impl Mixer {
     pub fn new(state_path: PathBuf, wake: mpsc::Sender<Wake>) -> Self {
-        let pending: HashSet<String> = std::fs::read_to_string(&state_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let ducked = std::fs::read_to_string(&state_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let legacy = std::fs::read_to_string(state_path.with_file_name(LEGACY_STATE)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        Self { wake, enumerator: None, devices: HashMap::new(), sessions: HashMap::new(), measured: HashSet::new(), loopbacks: HashMap::new(), watched: HashMap::new(), state_path, saved: pending.clone(), pending_restore: pending, legacy }
+        Self { wake, enumerator: None, devices: HashMap::new(), sessions: HashMap::new(), measured: HashSet::new(), loopbacks: HashMap::new(), watched: HashMap::new(), state_path, ducked, legacy }
     }
 
     /// Brings `devices` in line with the active outputs. New ones report their new sessions from here on. False if one
@@ -426,9 +424,9 @@ impl Mixer {
         if self.sessions.values().any(Session::disconnected) || self.devices.values().any(|d| d.system.as_ref().is_some_and(|l| l.is(DISCONNECTED))) {
             self.devices.clear(); // the audio service may have restarted under them
         }
-        let (gone, kept) = std::mem::take(&mut self.sessions).into_iter().partition(|(_, s)| s.gone());
+        let (gone, kept): (HashMap<_, _>, _) = std::mem::take(&mut self.sessions).into_iter().partition(|(_, s)| s.gone());
         self.sessions = kept;
-        self.let_go(gone);
+        gone.into_values().for_each(|mut s| s.restore()); // best effort: usually closed already
 
         let Ok(mut ok) = self.update_devices() else { return false };
         let mut all = scan.then(processes);
@@ -460,8 +458,7 @@ impl Mixer {
                     let Some((_, name)) = tree.first().cloned() else { continue };
                     let (Ok(vol), Ok(chan), Ok(meter)) = (ctl.cast::<ISimpleAudioVolume>(), ctl.cast::<IChannelAudioVolume>(), ctl.cast::<IAudioMeterInformation>()) else { continue };
                     let Ok(sid) = ctl.GetSessionIdentifier().map(take) else { continue };
-                    // A session recreated while we had it ducked starts with the ducked channels (Windows persists them).
-                    if self.pending_restore.remove(&sid) {
+                    if self.ducked.contains(&sid) {
                         set_channels(&chan, 1.0);
                     }
                     if let Some(v) = self.legacy.remove(&sid) {
@@ -481,7 +478,7 @@ impl Mixer {
             let _ = if self.legacy.is_empty() { std::fs::remove_file(path) } else { std::fs::write(path, serde_json::to_string(&self.legacy).unwrap_or_default()) };
         }
         let gone = std::mem::replace(&mut self.sessions, found);
-        self.let_go(gone);
+        gone.into_values().for_each(|mut s| s.restore());
 
         self.watched.clear();
         for s in self.sessions.values() {
@@ -506,15 +503,6 @@ impl Mixer {
             }
         }
         ok
-    }
-
-    fn let_go(&mut self, sessions: HashMap<String, Session>) {
-        for mut s in sessions.into_values() {
-            if s.last_set.take().is_some() {
-                self.pending_restore.insert(s.sid.clone()); // in case it comes back with the ducked channels
-                set_channels(&s.chan, 1.0); // best effort: the session is usually gone already
-            }
-        }
     }
 
     /// Opens the loopbacks of the measured apps that started playing and closes those of the ones that stopped a while ago.
@@ -565,33 +553,27 @@ impl Mixer {
                 continue; // not ducked and not about to be: no COM calls
             }
             if g >= 1.0 {
-                s.restore(&mut self.pending_restore);
+                s.restore();
                 continue;
+            }
+            if !self.ducked.contains(&s.sid) {
+                self.ducked.insert(s.sid.clone());
+                // Saved before touching it, in case we die.
+                let _ = std::fs::write(&self.state_path, serde_json::to_string(&self.ducked).unwrap_or_default());
             }
             if s.last_set.is_none_or(|last| (g - last).abs() > 0.001) && set_channels(&s.chan, g) {
                 s.last_set = Some(g);
             }
         }
-        self.save_state();
     }
 
     pub fn restore_all(&mut self) {
-        self.sessions.values_mut().for_each(|s| s.restore(&mut self.pending_restore));
-        self.save_state();
+        self.sessions.values_mut().for_each(Session::restore);
     }
 
     /// User-facing volume of each app (ducking doesn't change it).
     pub fn volumes(&self) -> HashMap<String, f32> {
         self.sessions.values().filter_map(|s| Some((s.name.clone(), unsafe { s.vol.GetMasterVolume() }.ok()?))).collect()
-    }
-
-    fn save_state(&mut self) {
-        let mut ducked: HashSet<String> = self.sessions.values().filter(|s| s.last_set.is_some()).map(|s| s.sid.clone()).collect();
-        ducked.extend(self.pending_restore.iter().cloned());
-        if ducked != self.saved {
-            let _ = std::fs::write(&self.state_path, serde_json::to_string(&ducked).unwrap_or_default());
-            self.saved = ducked;
-        }
     }
 }
 
